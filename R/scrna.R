@@ -1,5 +1,144 @@
 # Functions for scrna analyses.
 
+#' Add Azimuth annotations and a reference UMAP to a Seurat object
+#'
+#' Maps selected cells with raw transcript counts. Split counts layers are
+#' joined on a temporary assay, leaving the source layers intact. Predictions
+#' and mapping scores are added as `AZ_<tag>_` metadata columns, with missing
+#' values for unmapped cells. The projected UMAP contains only the mapped cells.
+#'
+#' @param object A Seurat object.
+#' @param assay Assay that defines the eligible query cells.
+#' @param reference Azimuth reference name or path to a local reference directory.
+#' @param cells Optional character vector of cell barcodes in `assay`.
+#'   When `NULL`, use all cells in that assay.
+#' @param counts_assay Assay containing raw counts. When `NULL`, use `RNA`
+#'   for an SCT assay and `assay` otherwise.
+#' @param tag Name used in the metadata prefix and the `azimuth.<tag>.umap`
+#'   reduction. Defaults to `assay` and is sanitized with `make.names()`.
+#' @param verbose Logical; show Azimuth progress messages.
+#'
+#' @return The Seurat object with Azimuth metadata and the projected reduction.
+#' @export
+add_azimuth <- function(
+  object,
+  assay = SeuratObject::DefaultAssay(object),
+  reference = "bonemarrowref",
+  cells = NULL,
+  counts_assay = NULL,
+  tag = assay,
+  verbose = TRUE
+) {
+  if (!inherits(object, "Seurat")) {
+    stop("object must be a Seurat object.", call. = FALSE)
+  }
+  assays <- SeuratObject::Assays(object)
+  if (!is.character(assay) || length(assay) != 1L || !assay %in% assays) {
+    stop("assay must name an existing assay in object.", call. = FALSE)
+  }
+  if (is.null(counts_assay)) {
+    counts_assay <- if (inherits(object[[assay]], "SCTAssay")) "RNA" else assay
+  }
+  if (!is.character(counts_assay) || length(counts_assay) != 1L ||
+    !counts_assay %in% assays) {
+    stop("counts_assay must name an existing raw-count assay in object.", call. = FALSE)
+  }
+  if (!is.character(tag) || length(tag) != 1L || is.na(tag) || !nzchar(tag)) {
+    stop("tag must be one non-empty string.", call. = FALSE)
+  }
+
+  assay_cells <- colnames(object[[assay]])
+  if (is.null(cells)) cells <- assay_cells
+  if (!is.character(cells) || !length(cells) || !all(cells %in% assay_cells)) {
+    stop("cells must contain barcodes from the query assay.", call. = FALSE)
+  }
+  full_cells <- colnames(object)
+  query_cells <- full_cells[full_cells %in% cells]
+  if (!requireNamespace("Azimuth", quietly = TRUE)) {
+    stop("Package 'Azimuth' is required for add_azimuth().", call. = FALSE)
+  }
+
+  raw <- object[[counts_assay]]
+  count_pattern <- "^counts($|\\.)"
+  count_layers <- grep(count_pattern, SeuratObject::Layers(raw), value = TRUE)
+  if (!length(count_layers)) {
+    stop("No raw counts layer found in assay: ", counts_assay, call. = FALSE)
+  }
+
+  if (length(count_layers) > 1L) {
+    if ("counts" %in% count_layers &&
+      all(query_cells %in% SeuratObject::Cells(raw, layer = "counts"))) {
+      count_layers <- "counts"
+    } else {
+      layer_cells <- SeuratObject::Cells(raw, layer = count_layers, simplify = FALSE)
+      selected_by_layer <- lapply(layer_cells, intersect, y = query_cells)
+      covered <- unlist(selected_by_layer, use.names = FALSE)
+      if (anyDuplicated(covered) || !setequal(covered, query_cells)) {
+        stop("Query cells are duplicated or missing across the counts layers.", call. = FALSE)
+      }
+      count_layers <- names(selected_by_layer)[lengths(selected_by_layer) > 0L]
+      if (length(count_layers) > 1L) {
+        layer_counts <- lapply(count_layers, function(layer) {
+          SeuratObject::LayerData(
+            raw,
+            layer = layer, cells = selected_by_layer[[layer]]
+          )
+        })
+        names(layer_counts) <- count_layers
+        raw <- SeuratObject::CreateAssay5Object(counts = layer_counts)
+        raw <- SeuratObject::JoinLayers(raw, layers = "counts", new = "azimuth_counts")
+        count_layers <- "azimuth_counts"
+      }
+    }
+  }
+
+  count_layer <- count_layers[[1L]]
+  if (!all(query_cells %in% SeuratObject::Cells(raw, layer = count_layer))) {
+    stop("The counts layer is missing query cells: ", count_layer, call. = FALSE)
+  }
+  counts <- SeuratObject::LayerData(raw, layer = count_layer, cells = query_cells)
+  if (nrow(counts) == 0L || !setequal(colnames(counts), query_cells)) {
+    stop("The raw counts matrix does not contain features and all query cells.", call. = FALSE)
+  }
+  if (!identical(colnames(counts), query_cells)) {
+    counts <- counts[, query_cells, drop = FALSE]
+  }
+
+  query <- SeuratObject::CreateSeuratObject(counts = counts, assay = "RNA", project = "Azimuth")
+  mapped <- Azimuth::RunAzimuth(
+    query = query, reference = reference, assay = "RNA",
+    do.adt = FALSE, umap.name = "ref.umap", verbose = verbose
+  )
+
+  mapped_meta <- mapped[[]]
+  mapped_cols <- grep("^(predicted\\.|mapping\\.score$)", names(mapped_meta), value = TRUE)
+  if (!length(mapped_cols) || !setequal(rownames(mapped_meta), query_cells)) {
+    stop("Azimuth returned no predictions or a different set of query cells.", call. = FALSE)
+  }
+  if (!"ref.umap" %in% SeuratObject::Reductions(mapped)) {
+    stop("Azimuth did not return the ref.umap reduction.", call. = FALSE)
+  }
+  projected_umap <- SeuratObject::Embeddings(mapped[["ref.umap"]])
+  if (!setequal(rownames(projected_umap), query_cells)) {
+    stop("Azimuth UMAP barcodes do not match the query cells.", call. = FALSE)
+  }
+
+  tag <- make.names(tag)
+  mapped_meta <- mapped_meta[match(full_cells, rownames(mapped_meta)), mapped_cols, drop = FALSE]
+  rownames(mapped_meta) <- full_cells
+  names(mapped_meta) <- paste0("AZ_", tag, "_", names(mapped_meta))
+  object <- SeuratObject::AddMetaData(object, metadata = mapped_meta)
+
+  projected_umap <- projected_umap[query_cells, , drop = FALSE]
+  key <- paste0("AZ", gsub("[^A-Za-z0-9]", "", tag), "_")
+  colnames(projected_umap) <- paste0(key, seq_len(ncol(projected_umap)))
+  object[[paste0("azimuth.", tag, ".umap")]] <- SeuratObject::CreateDimReducObject(
+    embeddings = projected_umap, key = key, assay = assay
+  )
+  object
+}
+
+
 #' Plot a Seurat UMAP by a metadata column
 #'
 #' Draws cells from an existing UMAP embedding and labels each group at its
@@ -41,7 +180,7 @@ plot_seurat_umap <- function(
     }
   } else {
     if (!is.character(colors) || !length(colors) || anyNA(colors) ||
-        inherits(try(grDevices::col2rgb(colors), silent = TRUE), "try-error")) {
+      inherits(try(grDevices::col2rgb(colors), silent = TRUE), "try-error")) {
       stop("colors must be a character vector of valid R colors.", call. = FALSE)
     }
     if (is.null(names(colors))) {

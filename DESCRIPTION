@@ -37,6 +37,7 @@ Imports:
     WGCNA,
     withr
 Suggests:
+    Azimuth,
     CellChat,
     circlize,
     clusterProfiler,

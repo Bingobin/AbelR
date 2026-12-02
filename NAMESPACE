@@ -1,4 +1,5 @@
 # Public AbelR functions.
+export(add_azimuth)
 export(Build_CellChat_object)
 export(build_bulkRNA_batches)
 export(build_ukb_multiomic_score)
